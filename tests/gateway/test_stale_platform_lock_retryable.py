@@ -17,6 +17,8 @@ Contract asserted here
 acquisition fails, regardless of the reason.
 """
 
+import json
+import os
 from typing import Any, Dict
 from unittest.mock import MagicMock, patch
 
@@ -71,3 +73,56 @@ def test_stale_lock_failure_is_retryable(adapter):
     assert result is False
     assert adapter._fatal_error_retryable is True
     assert adapter._fatal_error_code == "telegram-bot-token_lock"
+
+
+def test_null_start_time_lock_with_live_non_gateway_pid_is_stale(monkeypatch, tmp_path):
+    """A legacy scoped lock with no start_time must not be kept just because
+    macOS can read the reused live PID's start time.
+
+    This mirrors the observed failure: an old Telegram lock recorded
+    start_time=None, that PID was later reused by a GitHub Actions runner, and
+    the gateway refused to process Telegram messages because it trusted the
+    stale lock.
+    """
+    from gateway import status as status_mod
+
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path))
+    monkeypatch.setattr(status_mod, "_pid_exists", lambda pid: pid == 2348)
+    monkeypatch.setattr(status_mod, "_get_process_start_time", lambda pid: 178398737612)
+    monkeypatch.setattr(status_mod, "_looks_like_gateway_process", lambda pid: False)
+    monkeypatch.setattr(status_mod, "_read_process_cmdline", lambda pid: "Runner.Listener run --startuptype service")
+    monkeypatch.setattr(
+        status_mod,
+        "_build_pid_record",
+        lambda: {
+            "pid": os.getpid(),
+            "kind": "hermes-gateway",
+            "argv": ["hermes_cli/main.py", "gateway", "run", "--replace"],
+            "start_time": 999,
+        },
+    )
+
+    lock_path = status_mod._get_scope_lock_path("telegram-bot-token", "token-a")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text(
+        json.dumps(
+            {
+                "pid": 2348,
+                "kind": "hermes-gateway",
+                "argv": ["hermes_cli/main.py", "gateway", "run", "--replace"],
+                "start_time": None,
+                "scope": "telegram-bot-token",
+                "identity_hash": "legacy",
+                "metadata": {"platform": "telegram"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    acquired, existing = status_mod.acquire_scoped_lock("telegram-bot-token", "token-a")
+
+    assert acquired is True
+    assert existing is None
+    new_record = json.loads(lock_path.read_text(encoding="utf-8"))
+    assert new_record["pid"] == os.getpid()
+    assert new_record["start_time"] == 999
